@@ -11,7 +11,7 @@
 1. Run `npm run vendor:acorn -- <version>` (omit `<version>` to grab the latest release).
 2. Review the diff under `vendor/acorn/` and update parser defaults if the upstream API changes.
 3. Update this document with the new version number.
-4. Run `npm run check` and `npm test` to verify the vendored copy.
+4. Run `npm run lint` and `npm test` to verify the vendored copy.
 
 ## @sveltejs/acorn-typescript
 

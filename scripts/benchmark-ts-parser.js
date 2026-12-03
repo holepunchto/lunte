@@ -1,26 +1,21 @@
 #!/usr/bin/env node
 
-/**
- * Benchmarks the linter with and without the TypeScript parser forced for JS/JSX.
- *
- * By default it:
- * - samples 10 random sibling projects (directories with a package.json one level above the repo)
- * - runs each scenario ITERATIONS times (set ITERATIONS env, default 2)
- *
- * The script prints a summary table with average timings and overhead.
- */
+// Compare Acorn and Acorn+TypeScript on the same JavaScript from sibling projects.
+import process from 'process'
+import { access, readdir, readFile } from 'fs/promises'
+import { basename, join } from 'path'
+import { fileURLToPath } from 'url'
 
-const { readdir, access } = require('fs/promises')
-const { spawn } = require('child_process')
-const { join, resolve } = require('path')
+import { resolveFileTargets } from '../src/core/file-resolver.js'
+import { loadIgnore } from '../src/core/ignore.js'
+import { parse } from '../src/core/parser.js'
 
 const ITERATIONS = parseInt(process.env.ITERATIONS || '2', 10)
 const SAMPLE_SIZE = parseInt(process.env.SAMPLE_SIZE || '10', 10)
 const SEED = parseInt(process.env.SEED || '1337', 10)
 
-const repoRoot = resolve(__dirname, '..')
-const parentDir = resolve(repoRoot, '..')
-const lunteBin = resolve(repoRoot, 'packages/lunte/bin/lunte')
+const repoRoot = fileURLToPath(new URL('..', import.meta.url))
+const parentDir = fileURLToPath(new URL('../..', import.meta.url))
 
 function seededShuffle(array, seed) {
   const result = [...array]
@@ -42,7 +37,7 @@ async function findCandidateProjects() {
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
     const dir = join(parentDir, entry.name)
-    if (entry.name === 'lunte') continue // skip the current repo
+    if (entry.name === basename(repoRoot)) continue
     try {
       await access(join(dir, 'package.json'))
       candidates.push(dir)
@@ -69,50 +64,45 @@ function formatPct(value) {
   return `${value >= 0 ? '+' : ''}${value.toFixed(1).padStart(5)}%`
 }
 
-function runCommand(cmd, args, { cwd, env } = {}) {
-  return new Promise((resolve) => {
-    const started = process.hrtime.bigint()
-    const child = spawn(cmd, args, {
-      cwd,
-      env: env ? { ...process.env, ...env } : process.env,
-      stdio: ['ignore', 'ignore', 'pipe']
-    })
-
-    let stderr = ''
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString()
-    })
-
-    child.on('close', (code) => {
-      const durationMs = Number(process.hrtime.bigint() - started) / 1e6
-      resolve({ code, durationMs, stderr })
-    })
-  })
+function timeParses(inputs, pathKey) {
+  const start = process.hrtime.bigint()
+  for (const input of inputs) parse(input.source, { filePath: input[pathKey] })
+  return Number(process.hrtime.bigint() - start) / 1e6
 }
 
 async function benchmarkProject(dir) {
-  const baseline = []
-  const forced = []
+  const ignore = await loadIgnore({ cwd: dir })
+  const files = await resolveFileTargets(['.'], { cwd: dir, ignore })
+  const inputs = []
+  let skipped = 0
 
+  for (const filePath of files) {
+    if (!/\.[cm]?js$/i.test(filePath)) continue
+    const source = await readFile(filePath, 'utf8')
+    // The extension selects the parser; neither the file nor its contents change.
+    const tsPath = `${filePath}.ts`
+    try {
+      parse(source, { filePath })
+      parse(source, { filePath: tsPath })
+      inputs.push({ source, filePath, tsPath })
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+      skipped += 1
+    }
+  }
+
+  console.log(
+    `${basename(dir)}: ${inputs.length} comparable files, ${skipped} parse failures skipped`
+  )
+  if (inputs.length === 0) return null
+
+  let acorn = 0
+  let typescript = 0
   for (let i = 0; i < ITERATIONS; i += 1) {
-    baseline.push(await runCommand('node', [lunteBin, '--typescript', '.'], { cwd: dir }))
-    forced.push(
-      await runCommand('node', [lunteBin, '.'], {
-        cwd: dir,
-        env: { ...process.env, LUNTE_FORCE_TS_PARSER: '1' }
-      })
-    )
+    acorn += timeParses(inputs, 'filePath')
+    typescript += timeParses(inputs, 'tsPath')
   }
-
-  const average = (runs) => runs.reduce((sum, r) => sum + r.durationMs, 0) / runs.length
-
-  return {
-    dir,
-    baseline,
-    forced,
-    avgBaseline: average(baseline),
-    avgForced: average(forced)
-  }
+  return { dir, acorn: acorn / ITERATIONS, typescript: typescript / ITERATIONS }
 }
 
 async function main() {
@@ -124,35 +114,21 @@ async function main() {
 
   const results = []
   for (const dir of projects) {
-    console.log(`Benchmarking ${dir}...`)
     const result = await benchmarkProject(dir)
-    results.push(result)
-    for (const [label, runs] of [
-      ['baseline (--typescript)', result.baseline],
-      ['forced   (LUNTE_FORCE_TS_PARSER=1)', result.forced]
-    ]) {
-      const codes = runs.map((r) => r.code).join(', ')
-      const durations = runs.map((r) => `${r.durationMs.toFixed(1)}ms`).join(', ')
-      console.log(`  ${label}: codes [${codes}] times [${durations}]`)
-      const failed = runs.find((r) => r.code !== 0)
-      if (failed && failed.stderr) {
-        console.log(`    stderr (first failure): ${failed.stderr.slice(0, 500).trimEnd()}`)
-      }
-    }
+    if (result) results.push(result)
   }
+  if (results.length === 0) throw new Error('No JavaScript files accepted by both parsers')
 
-  console.log('\nSummary (averages)')
-  console.log('project'.padEnd(28), 'base ms', 'forced ms', 'diff ms', 'overhead')
-  for (const r of results) {
-    const diff = r.avgForced - r.avgBaseline
-    const overhead = (diff / r.avgBaseline) * 100
-    const label = r.dir.split('/').pop()
+  console.log('\nSummary (average parse time per project)')
+  console.log('project'.padEnd(28), 'acorn ms', 'ts ms', 'diff ms', 'overhead')
+  for (const { dir, acorn, typescript } of results) {
+    const diff = typescript - acorn
     console.log(
-      label.padEnd(28),
-      formatMs(r.avgBaseline),
-      formatMs(r.avgForced),
+      basename(dir).padEnd(28),
+      formatMs(acorn),
+      formatMs(typescript),
       formatMs(diff),
-      formatPct(overhead)
+      formatPct((diff / acorn) * 100)
     )
   }
 }
